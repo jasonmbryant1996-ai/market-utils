@@ -1,25 +1,31 @@
-name: Regime Monitor
+name: Trading Monitor
 
 on:
   schedule:
-    # Safety net only — every 6 hours in case the self-chain trigger below
-    # ever fails to fire. The REAL continuity mechanism is the "Trigger
-    # next run" step at the end of this job, not this cron schedule.
+    # Safety net only - the REAL continuity mechanism is the "Trigger next run" step at the end of the job.
     - cron: "0 */6 * * *"
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "run = start the monitor loop | probe = only test which exchanges answer from GitHub's runners"
+        type: choice
+        options: [run, probe]
+        default: run
 
 permissions:
-  contents: write   # only needed for this repo's own git history now
-                     # (code checkout) — state no longer lives here.
+  contents: read
 
 concurrency:
-  group: regime-monitor
-  cancel-in-progress: false   # queue, don't kill an in-progress loop
+  group: regime-monitor          # same group as before: only one monitor at a time, the next one queues
+  cancel-in-progress: false
 
 jobs:
   monitor:
     runs-on: ubuntu-latest
-    timeout-minutes: 350      # hard platform cap on GitHub-hosted runners is 360
+    timeout-minutes: 350         # GitHub's hard cap is 360
+    env:
+      PYTHONUNBUFFERED: "1"
+      MPLBACKEND: Agg
 
     steps:
       - name: Checkout
@@ -29,181 +35,55 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-
-      - name: Cache pip packages
-        uses: actions/cache@v4
-        with:
-          path: ~/.cache/pip
-          key: pip-${{ runner.os }}-${{ hashFiles('requirements.txt') }}
-          restore-keys: |
-            pip-${{ runner.os }}-
+          cache: pip
+          cache-dependency-path: requirements.txt
 
       - name: Install dependencies
         run: python -m pip install -r requirements.txt --quiet
 
-      - name: Restore feature cache
-        uses: actions/cache@v4
-        with:
-          path: /tmp/regime_feature_cache.pkl
-          # v2: bumped after fixing the RSI-EMA-truncation and IFVG
-          # premature-bucket-commit bugs in regime-core (Sept 2026). The
-          # old cache's df_feat / ifvg_state_dict were computed with the
-          # buggy logic — IFVG's active-fvg lists especially don't
-          # self-correct on their own, so restoring an old cache under
-          # the OLD key would keep feeding a corrupted state into the
-          # now-fixed code forever. Bumping the key prefix makes every
-          # feature-cache-* entry unreachable, so the next run gets a
-          # guaranteed cache miss and does a full, clean bootstrap
-          # instead. Safe to fold back to "feature-cache-" (drop the
-          # v2) once this has run at least once past the transition.
-          key: feature-cache-v2-${{ github.run_id }}
-          restore-keys: |
-            feature-cache-v2-
-
-      - name: Restore 105 raw cache
-        uses: actions/cache@v4
-        with:
-          # Completely separate from the v35 feature cache above: raw
-          # OHLCV + funding + fear&greed for the 105-feature pipeline
-          # (bull_105). Never share a key prefix with feature-cache-v2 —
-          # a 105 raw frame restored into the v35 path (or vice versa)
-          # would silently corrupt live features.
-          path: /tmp/regime_raw_cache_105.pkl
-          key: feature-cache-105-v1-${{ github.run_id }}
-          restore-keys: |
-            feature-cache-105-v1-
-
-      - name: Fetch private core
+      - name: Fetch private code
         env:
           GH_TOKEN: ${{ secrets.GH_PAT }}
         run: |
           set -e
-          mkdir -p src   # market-utils no longer has ANY files checked in
-                         # under src/ now that features.py/model_arch.py/
-                         # model_registry.py moved to the private repo —
-                         # git doesn't track empty directories, so after
-                         # `actions/checkout@v4` there's no src/ at all for
-                         # `cp` to write into below without this.
-          REGIME_CORE_DIR="${RUNNER_TEMP}/regime-core"
-          gh repo clone jasonmbryant1996-ai/regime-core "$REGIME_CORE_DIR" -- --depth=1
+          gh repo clone jasonmbryant1996-ai/regime-core "$RUNNER_TEMP/regime-core" -- --depth=1
+          test -d "$RUNNER_TEMP/regime-core/tradewatch" || { echo "tradewatch/ folder not found at the root of regime-core"; exit 1; }
+          echo "PYTHONPATH=$RUNNER_TEMP/regime-core" >> "$GITHUB_ENV"
 
-          cp "$REGIME_CORE_DIR"/src/features.py            src/features.py
-          cp "$REGIME_CORE_DIR"/src/model_arch.py          src/model_arch.py
-          cp "$REGIME_CORE_DIR"/src/model_registry.py      src/model_registry.py
-          cp "$REGIME_CORE_DIR"/src/live_monitor.py        src/live_monitor.py
-          cp "$REGIME_CORE_DIR"/src/paper_trader.py        src/paper_trader.py
-          cp "$REGIME_CORE_DIR"/src/ifvg_state.py          src/ifvg_state.py
-          cp "$REGIME_CORE_DIR"/src/feature_cache.py       src/feature_cache.py
-          cp "$REGIME_CORE_DIR"/src/feature_health_check.py src/feature_health_check.py
-          cp "$REGIME_CORE_DIR"/src/telegram_commands.py   src/telegram_commands.py
-          cp "$REGIME_CORE_DIR"/src/notify_job.py          src/notify_job.py
-          cp "$REGIME_CORE_DIR"/src/features_105.py        src/features_105.py
-          cp "$REGIME_CORE_DIR"/src/data_105.py            src/data_105.py
-          cp "$REGIME_CORE_DIR"/src/feature_cache_105.py   src/feature_cache_105.py
-          cp "$REGIME_CORE_DIR"/src/feature_health_check_105.py   src/feature_health_check_105.py
-          cp "$REGIME_CORE_DIR"/src/backtest_105.py   src/backtest_105.py
-          cp "$REGIME_CORE_DIR"/src/backtest_report.py   src/backtest_report.py
-          cp "$REGIME_CORE_DIR"/src/check_window_equivalence.py   src/check_window_equivalence.py
-          cp "$REGIME_CORE_DIR"/src/run_backtest_cli.py   src/run_backtest_cli.py
-
-          # checkout, not in this (public) repo
-          # Keep the clone around for the rest of the job (RUNNER_TEMP
-          # survives the job, gets wiped after) instead of deleting it, so
-          # later steps can read/write/commit/push state there directly.
-          mkdir -p "$REGIME_CORE_DIR/state"
-          git -C "$REGIME_CORE_DIR" config user.email "regime-bot@users.noreply.github.com"
-          git -C "$REGIME_CORE_DIR" config user.name  "regime-monitor-bot"
-
-          # Authenticate the push remote once, here, while GH_TOKEN is in
-          # scope for this step. This persists in the clone's local git
-          # config for the rest of the job, so later steps (which don't
-          # carry GH_PAT in their own env) can still `git push` from it.
-          # GitHub Actions automatically masks the literal secret value in
-          # all logs, including if this URL is ever echoed.
-          git -C "$REGIME_CORE_DIR" remote set-url origin \
-            "https://x-access-token:${GH_TOKEN}@github.com/jasonmbryant1996-ai/regime-core.git"
-
-          echo "REGIME_CORE_CHECKOUT=$REGIME_CORE_DIR" >> "$GITHUB_ENV"
-          echo "Private core fetched (18 files). State checkout kept at $REGIME_CORE_DIR."
-
-      - name: Download model artifacts
+      - name: Probe exchanges (manual run, mode=probe)
+        if: ${{ inputs.mode == 'probe' }}
         env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python -m tradewatch probe
+
+      - name: Run monitor
+        if: ${{ inputs.mode != 'probe' }}
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}          # alerts + the only chat allowed to send commands
+          TELEGRAM_OPS_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID_OPS }}  # optional: start/stop notices (defaults to the chat above)
+          EXCHANGES: "binance,okx,bitget,gate,bybit"                 # preference order; fail-over moves down the list
+          STATE_REPO: jasonmbryant1996-ai/regime-core
+          STATE_BRANCH: bot-state
+          STATE_DIR: ${{ runner.temp }}/tw
           GH_TOKEN: ${{ secrets.GH_PAT }}
-        run: |
-          set -e
-          for MODEL_NAME in bear_6h bull_48h bull_105; do
-            ARTIFACT_ID=$(gh api "/repos/${{ github.repository }}/actions/artifacts?per_page=100" \
-              --jq "[.artifacts[] | select(.name==\"regime-model-${MODEL_NAME}\" and .expired==false)] | sort_by(.created_at) | last | .id")
+        run: python -m tradewatch run --max-minutes 335
 
-            if [ -z "$ARTIFACT_ID" ] || [ "$ARTIFACT_ID" = "null" ]; then
-              echo "WARNING: no non-expired artifact named regime-model-${MODEL_NAME} found."
-              echo "That model will be SKIPPED this run (live_monitor logs the missing files)."
-              echo "Run upload_model.py for it, or re-upload before its 90-day retention expires."
-              continue
-            fi
-
-            gh api "/repos/${{ github.repository }}/actions/artifacts/$ARTIFACT_ID/zip" \
-              > "/tmp/model_${MODEL_NAME}.zip"
-
-            mkdir -p "model/${MODEL_NAME}"
-            unzip -o -q "/tmp/model_${MODEL_NAME}.zip" -d "model/${MODEL_NAME}/"
-            echo "  ✓ ${MODEL_NAME} ready"
-          done
-          echo "Model artifact download finished."
-
-      - name: Notify job start
-        env:
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID:   ${{ secrets.TELEGRAM_CHAT_ID_OPS }}
-          GITHUB_RUN_ID:      ${{ github.run_id }}
-          GITHUB_RUN_NUMBER:  ${{ github.run_number }}
-        run: python src/notify_job.py start
-
-      - name: Run regime monitor loop
-        env:
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID:   ${{ secrets.TELEGRAM_CHAT_ID }}
-          TELEGRAM_GROUP_CHAT_ID:   ${{ secrets.TELEGRAM_GROUP_CHAT_ID }}
-          TELEGRAM_FEED_CHAT_ID:   ${{ secrets.TELEGRAM_FEED_CHAT_ID }}
-        run: |
-          JOB_START_TS=$(date +%s)
-          echo "JOB_START_EPOCH=$JOB_START_TS" >> "$GITHUB_ENV"
-
-          END_TIME=$(( JOB_START_TS + 335*60 ))   # ~5h35m, buffer under 350min timeout
-          ITERATION=1
-          while [ "$(date +%s)" -lt "$END_TIME" ]; do
-            TICK_START=$(date +%s)
-            python src/live_monitor.py || echo "Monitor run failed — continuing loop"
-            echo "ITERATIONS=$ITERATION" >> "$GITHUB_ENV"
-            ITERATION=$((ITERATION + 1))
-            # Sleep only the REMAINDER of a 300s cycle, not a flat 300s on
-            # top of however long the tick itself took -- matters more once
-            # /recompute_on makes a tick take ~90s instead of ~10-20s, but
-            # keeps the ~5min cadence honest either way. Floor of 10s so a
-            # tick that ever runs long (bad network, retries) never causes
-            # back-to-back runs hammering the API.
-            TICK_ELAPSED=$(( $(date +%s) - TICK_START ))
-            SLEEP_FOR=$(( 300 - TICK_ELAPSED ))
-            if [ "$SLEEP_FOR" -lt 10 ]; then
-              SLEEP_FOR=10
-            fi
-            sleep "$SLEEP_FOR"
-          done
-          echo "ITERATIONS=$ITERATION" >> "$GITHUB_ENV"
-
-      # ── Self-chain: immediately trigger the next run ────────────────────────
+      # Self-chain: start the next run. `success() || failure()` (NOT always()) so that cancelling this run from
+      # the Actions tab really stops the monitor instead of immediately respawning it.
       - name: Trigger next run
-        if: always()
+        if: ${{ inputs.mode != 'probe' && (success() || failure()) }}
         env:
           GH_TOKEN: ${{ secrets.GH_PAT }}
-        run: |
-          gh workflow run regime_monitor.yml --repo ${{ github.repository }} --ref main
+        run: gh workflow run regime_monitor.yml --repo ${{ github.repository }} --ref main
 
-      - name: Notify job end
-        if: always()
+      - name: Tell me if the job died
+        if: ${{ failure() || cancelled() }}
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID:   ${{ secrets.TELEGRAM_CHAT_ID_OPS }}
-          GITHUB_RUN_ID:      ${{ github.run_id }}
-          GITHUB_RUN_NUMBER:  ${{ github.run_number }}
-        run: python src/notify_job.py end
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TELEGRAM_OPS_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID_OPS }}
+          GITHUB_RUN_NUMBER: ${{ github.run_number }}
+          JOB_STATUS: ${{ job.status }}
+        run: python -m tradewatch notify
