@@ -1,4 +1,4 @@
-name: Trading Monitor
+name: Monitor
 
 on:
   schedule:
