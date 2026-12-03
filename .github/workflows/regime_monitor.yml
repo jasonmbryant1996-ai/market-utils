@@ -55,7 +55,6 @@ jobs:
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          TWELVEDATA_API_KEY: ${{ secrets.TWELVEDATA_API_KEY }}    # optional: enables the forex probe row
         run: python -m tradewatch probe
 
       - name: Run monitor
@@ -65,7 +64,6 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}          # alerts + the only chat allowed to send commands
           TELEGRAM_OPS_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID_OPS }}  # optional: start/stop notices (defaults to the chat above)
           EXCHANGES: "binance,okx,bitget,gate,bybit"                 # preference order; fail-over moves down the list
-          TWELVEDATA_API_KEY: ${{ secrets.TWELVEDATA_API_KEY }}      # optional: enables forex pairs (/add EURUSD)
           STATE_REPO: jasonmbryant1996-ai/regime-core
           STATE_BRANCH: bot-state
           STATE_DIR: ${{ runner.temp }}/tw
